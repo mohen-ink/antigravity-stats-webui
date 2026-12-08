@@ -1,8 +1,16 @@
 import React, { useEffect, useState } from 'react';
 import { Copy, Minus, Pin, Square, X } from 'lucide-react';
-import { getDesktopWindow, isTauriRuntime } from '../utils/tauri';
+import { getDesktopWindow, hideDesktopToTray, isTauriRuntime } from '../utils/tauri';
 
-export const WindowControls: React.FC = () => {
+interface WindowControlsProps {
+  minimizeToTray: boolean;
+  onRequestClose: () => void;
+}
+
+export const WindowControls: React.FC<WindowControlsProps> = ({
+  minimizeToTray,
+  onRequestClose,
+}) => {
   const [maximized, setMaximized] = useState(false);
   const [pinned, setPinned] = useState(false);
 
@@ -61,7 +69,11 @@ export const WindowControls: React.FC = () => {
   };
 
   const handleMinimize = () => {
-    getDesktopWindow()?.minimize().catch(() => {});
+    if (minimizeToTray) {
+      hideDesktopToTray().catch(() => {});
+    } else {
+      getDesktopWindow()?.minimize().catch(() => {});
+    }
   };
 
   const handleToggleMaximize = async () => {
@@ -77,7 +89,7 @@ export const WindowControls: React.FC = () => {
   };
 
   const handleClose = () => {
-    getDesktopWindow()?.close().catch(() => {});
+    onRequestClose();
   };
 
   return (
@@ -98,7 +110,7 @@ export const WindowControls: React.FC = () => {
       <button
         type="button"
         onClick={handleMinimize}
-        title="最小化"
+        title={minimizeToTray ? '最小化到托盘' : '最小化'}
         className="h-7 w-7 rounded-md inline-flex items-center justify-center text-zinc-500 dark:text-zinc-400 hover:bg-zinc-200/70 dark:hover:bg-white/[0.07] hover:text-zinc-900 dark:hover:text-zinc-100 transition-colors"
       >
         <Minus className="w-3.5 h-3.5" />

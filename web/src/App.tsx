@@ -9,7 +9,7 @@ import {
   Sun,
   Moon,
   ShieldCheck,
-  Sliders,
+  Settings,
 } from 'lucide-react';
 import {
   api,
@@ -28,9 +28,26 @@ import { SessionDetailDrawer } from './pages/SessionDetailDrawer';
 import { ModelsSpeedPage } from './pages/ModelsSpeedPage';
 import { CallLogsPage, type CallsFilterState } from './pages/CallLogsPage';
 import { PricingPage } from './pages/PricingPage';
-import { ContextLimitsModal } from './components/ContextLimitsModal';
+import { SettingsModal, type SettingsTab } from './components/SettingsModal';
+import { CloseConfirmModal } from './components/CloseConfirmModal';
 import { WindowControls } from './components/WindowControls';
-import { getDesktopWindow, isTauriRuntime, revealDesktopWindow, syncDesktopTheme } from './utils/tauri';
+import {
+  applyMirrorUrl,
+  checkDesktopUpdates,
+  getDesktopAppMeta,
+  getDesktopWindow,
+  hideDesktopToTray,
+  installDesktopUpdate,
+  isTauriRuntime,
+  listenDesktopEvent,
+  quitDesktopApp,
+  revealDesktopWindow,
+  syncDesktopBehavior,
+  syncDesktopTheme,
+  type DesktopAppMeta,
+  type UpdateCheckResult,
+  type UpdateProgressEvent,
+} from './utils/tauri';
 
 type NavTab = 'overview' | 'sessions' | 'models' | 'calls' | 'pricing';
 
@@ -70,7 +87,17 @@ export default function App() {
   });
 
   const [drawerSession, setDrawerSession] = useState<{ id: string; source?: string } | null>(null);
-  const [limitsModalOpen, setLimitsModalOpen] = useState(false);
+  const [settingsModal, setSettingsModal] = useState<{ open: boolean; tab: SettingsTab }>({
+    open: false,
+    tab: 'general',
+  });
+  const [closeModalOpen, setCloseModalOpen] = useState(false);
+  const [appMeta, setAppMeta] = useState<DesktopAppMeta | null>(null);
+  const [updateInfo, setUpdateInfo] = useState<UpdateCheckResult | null>(null);
+  const [updateChecking, setUpdateChecking] = useState(false);
+  const [updateInstalling, setUpdateInstalling] = useState(false);
+  const [updateProgress, setUpdateProgress] = useState<UpdateProgressEvent | null>(null);
+  const [updateError, setUpdateError] = useState<string | null>(null);
   const [pricingHighlight, setPricingHighlight] = useState<string | null>(null);
   const [isRefreshing, setIsRefreshing] = useState(false);
   const [errorBanner, setErrorBanner] = useState<string | null>(null);
@@ -84,6 +111,7 @@ export default function App() {
     else root.classList.remove('dark');
     savePrefs(prefs);
     syncDesktopTheme(isDark);
+    syncDesktopBehavior(prefs.minimizeToTray, prefs.closeBehavior);
   }, [prefs]);
 
   useEffect(() => {
@@ -105,9 +133,54 @@ export default function App() {
       }
     };
     window.addEventListener('contextmenu', onContextMenu);
+
+    let active = true;
+    const unlisteners: Array<() => void> = [];
+    listenDesktopEvent('app-close-requested', () => {
+      if (active) setCloseModalOpen(true);
+    }).then((fn) => {
+      if (active) unlisteners.push(fn);
+      else fn();
+    });
+    listenDesktopEvent('app-open-settings', () => {
+      if (active) setSettingsModal({ open: true, tab: 'general' });
+    }).then((fn) => {
+      if (active) unlisteners.push(fn);
+      else fn();
+    });
+    listenDesktopEvent<UpdateProgressEvent>('update-download-progress', (payload) => {
+      if (active && payload) setUpdateProgress(payload);
+    }).then((fn) => {
+      if (active) unlisteners.push(fn);
+      else fn();
+    });
+
+    getDesktopAppMeta().then((meta) => {
+      if (active && meta) setAppMeta(meta);
+    });
+
+    let startupTimer: number | null = null;
+    if (prefs.autoCheckUpdate) {
+      startupTimer = window.setTimeout(() => {
+        checkDesktopUpdates(prefs.updateMirrorUrl)
+          .then((res) => {
+            if (active) {
+              setUpdateInfo(res);
+              setUpdateError(null);
+            }
+          })
+          .catch(() => {
+            // Silent on startup so offline use is never disturbed
+          });
+      }, 3000);
+    }
+
     return () => {
+      active = false;
       cancelAnimationFrame(raf);
+      if (startupTimer !== null) window.clearTimeout(startupTimer);
       window.removeEventListener('contextmenu', onContextMenu);
+      for (const fn of unlisteners) fn();
     };
   }, [isDesktop]);
 
@@ -215,6 +288,85 @@ export default function App() {
     getDesktopWindow()?.toggleMaximize().catch(() => {});
   };
 
+  const handleRequestClose = useCallback(() => {
+    if (!isDesktop) return;
+    if (prefs.closeBehavior === 'tray') {
+      hideDesktopToTray().catch(() => {});
+    } else if (prefs.closeBehavior === 'exit') {
+      quitDesktopApp().catch(() => {});
+    } else {
+      setCloseModalOpen(true);
+    }
+  }, [isDesktop, prefs.closeBehavior]);
+
+  const handleConfirmClose = useCallback(
+    async (action: 'tray' | 'exit', remember: boolean) => {
+      setCloseModalOpen(false);
+      if (remember) {
+        const nextPrefs: UserPrefs = { ...prefs, closeBehavior: action };
+        // Persist synchronously before potential immediate exit
+        savePrefs(nextPrefs);
+        setPrefs(nextPrefs);
+        await syncDesktopBehavior(nextPrefs.minimizeToTray, nextPrefs.closeBehavior);
+      }
+      if (action === 'exit') {
+        await quitDesktopApp();
+      } else {
+        await hideDesktopToTray();
+      }
+    },
+    [prefs]
+  );
+
+  const handleCheckUpdates = useCallback(
+    async (overrideMirror?: string) => {
+      if (!isDesktop || updateChecking || updateInstalling) return;
+      const mirrorToUse =
+        typeof overrideMirror === 'string' ? overrideMirror : prefs.updateMirrorUrl;
+      setUpdateChecking(true);
+      setUpdateError(null);
+      try {
+        const res = await checkDesktopUpdates(mirrorToUse);
+        setUpdateInfo(res);
+      } catch (err: any) {
+        setUpdateError(err?.message || '检查更新失败，请稍后重试');
+      } finally {
+        setUpdateChecking(false);
+      }
+    },
+    [isDesktop, prefs.updateMirrorUrl, updateChecking, updateInstalling]
+  );
+
+  const handleInstallUpdate = useCallback(async () => {
+    if (
+      !isDesktop ||
+      updateInstalling ||
+      (!updateInfo?.downloadUrl && !updateInfo?.rawDownloadUrl) ||
+      !updateInfo.assetName ||
+      !updateInfo.sha256
+    ) {
+      return;
+    }
+    const effectiveDownloadUrl = updateInfo.rawDownloadUrl
+      ? applyMirrorUrl(updateInfo.rawDownloadUrl, prefs.updateMirrorUrl)
+      : updateInfo.downloadUrl!;
+    setUpdateInstalling(true);
+    setUpdateError(null);
+    setUpdateProgress({ phase: 'downloading', downloaded: 0, total: updateInfo.size, percent: 0 });
+    try {
+      await installDesktopUpdate({
+        downloadUrl: effectiveDownloadUrl,
+        assetName: updateInfo.assetName,
+        expectedSha256: updateInfo.sha256,
+        installMode: updateInfo.installMode,
+      });
+    } catch (err: any) {
+      setUpdateError(err?.message || '下载或安装更新失败');
+      setUpdateInstalling(false);
+      setUpdateProgress(null);
+    }
+  }, [isDesktop, prefs.updateMirrorUrl, updateInfo, updateInstalling]);
+
   return (
     <div
       className={`${
@@ -271,11 +423,23 @@ export default function App() {
         <div className="p-3.5 border-t border-zinc-200/80 dark:border-white/[0.07] space-y-2.5">
           <button
             type="button"
-            onClick={() => setLimitsModalOpen(true)}
-            className="w-full px-3 py-2 rounded-lg text-xs text-zinc-600 dark:text-zinc-400 hover:text-zinc-900 dark:hover:text-zinc-100 hover:bg-zinc-100 dark:hover:bg-white/[0.05] flex items-center gap-2 transition-colors"
+            onClick={() =>
+              setSettingsModal({
+                open: true,
+                tab: updateInfo?.hasUpdate ? 'update' : 'general',
+              })
+            }
+            className="w-full px-3 py-2 rounded-lg text-xs text-zinc-600 dark:text-zinc-400 hover:text-zinc-900 dark:hover:text-zinc-100 hover:bg-zinc-100 dark:hover:bg-white/[0.05] flex items-center justify-between gap-2 transition-colors"
           >
-            <Sliders className="w-3.5 h-3.5" />
-            模型上下文上限设置
+            <span className="flex items-center gap-2">
+              <Settings className="w-3.5 h-3.5" />
+              应用设置
+            </span>
+            {updateInfo?.hasUpdate && (
+              <span className="px-1.5 py-0.5 text-[10px] rounded-full bg-emerald-500/15 text-emerald-600 dark:text-emerald-400 font-medium tabular-nums">
+                {updateInfo.tag}
+              </span>
+            )}
           </button>
 
           <div className="px-3 py-2.5 rounded-lg bg-zinc-50 dark:bg-white/[0.03] border border-zinc-200/70 dark:border-white/[0.06] text-[11px] space-y-1">
@@ -426,10 +590,30 @@ export default function App() {
               {prefs.theme === 'dark' ? <Sun className="w-4 h-4" /> : <Moon className="w-4 h-4" />}
             </button>
 
+            <button
+              type="button"
+              onClick={() =>
+                setSettingsModal({
+                  open: true,
+                  tab: updateInfo?.hasUpdate ? 'update' : 'general',
+                })
+              }
+              title={updateInfo?.hasUpdate ? `发现新版本 ${updateInfo.tag}，点击查看` : '应用设置'}
+              className="relative h-8 w-8 rounded-md text-zinc-600 dark:text-zinc-300 hover:bg-zinc-200/60 dark:hover:bg-white/[0.06] inline-flex items-center justify-center transition-colors"
+            >
+              <Settings className="w-4 h-4" />
+              {updateInfo?.hasUpdate && (
+                <span className="absolute top-1.5 right-1.5 w-1.5 h-1.5 rounded-full bg-emerald-500" />
+              )}
+            </button>
+
             {isDesktop && (
               <>
                 <span className="h-4 w-px bg-zinc-200 dark:bg-white/[0.1]" />
-                <WindowControls />
+                <WindowControls
+                  minimizeToTray={prefs.minimizeToTray}
+                  onRequestClose={handleRequestClose}
+                />
               </>
             )}
           </div>
@@ -465,7 +649,7 @@ export default function App() {
               searchQuery={sessionSearch}
               onSearchQueryChange={setSessionSearch}
               contextLimitOverrides={prefs.contextLimits}
-              onOpenLimitsModal={() => setLimitsModalOpen(true)}
+              onOpenLimitsModal={() => setSettingsModal({ open: true, tab: 'limits' })}
               onSelectSession={(s) => setDrawerSession({ id: s.sessionId, source: s.source })}
             />
           )}
@@ -511,12 +695,34 @@ export default function App() {
         onJumpToCalls={handleJumpSessionCalls}
       />
 
-      <ContextLimitsModal
-        open={limitsModalOpen}
-        onClose={() => setLimitsModalOpen(false)}
+      <SettingsModal
+        open={settingsModal.open}
+        initialTab={settingsModal.tab}
+        isDesktop={isDesktop}
+        prefs={prefs}
         models={knownModelsForLimits}
-        overrides={prefs.contextLimits}
-        onSave={(nextOverrides) => setPrefs((p) => ({ ...p, contextLimits: nextOverrides }))}
+        updater={
+          isDesktop
+            ? {
+                meta: appMeta,
+                info: updateInfo,
+                checking: updateChecking,
+                installing: updateInstalling,
+                progress: updateProgress,
+                error: updateError,
+                onCheck: handleCheckUpdates,
+                onInstall: handleInstallUpdate,
+              }
+            : undefined
+        }
+        onClose={() => setSettingsModal((s) => ({ ...s, open: false }))}
+        onUpdatePrefs={(patch) => setPrefs((p) => ({ ...p, ...patch }))}
+      />
+
+      <CloseConfirmModal
+        open={closeModalOpen}
+        onCancel={() => setCloseModalOpen(false)}
+        onConfirm={handleConfirmClose}
       />
     </div>
   );

@@ -3,6 +3,7 @@ pub mod models;
 pub mod pricing;
 pub mod protobuf;
 pub mod session_detail;
+pub mod updater;
 
 use collector::CollectorEngine;
 use models::{
@@ -10,14 +11,17 @@ use models::{
     PricingMutationResponse, PricingRule, SessionDetailResponse, SessionsQuery, SessionsResponse,
 };
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use tauri::menu::{Menu, MenuItem, PredefinedMenuItem};
 use tauri::tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent};
-use tauri::{Manager, State, Window};
-use tauri_plugin_window_state::StateFlags;
+use tauri::{AppHandle, Emitter, Manager, State, Window, WindowEvent};
+use tauri_plugin_window_state::{AppHandleExt, StateFlags};
 
 pub struct AppState {
     pub engine: Arc<Mutex<CollectorEngine>>,
+    pub minimize_to_tray: AtomicBool,
+    pub close_behavior: Mutex<String>,
 }
 
 #[cfg(windows)]
@@ -230,7 +234,120 @@ fn reveal_main_window(window: Window, dark: Option<bool>) {
     }
 }
 
-fn show_and_focus_main(app: &tauri::AppHandle) {
+#[tauri::command]
+fn sync_desktop_behavior(
+    state: State<'_, AppState>,
+    minimize_to_tray: bool,
+    close_behavior: String,
+) {
+    state
+        .minimize_to_tray
+        .store(minimize_to_tray, Ordering::Relaxed);
+    let normalized = match close_behavior.as_str() {
+        "tray" => "tray",
+        "exit" => "exit",
+        _ => "ask",
+    };
+    if let Ok(mut guard) = state.close_behavior.lock() {
+        *guard = normalized.to_string();
+    }
+}
+
+#[tauri::command]
+fn hide_to_tray(window: Window) {
+    let _ = window.hide();
+}
+
+fn quit_application(app: &AppHandle) {
+    let _ = app.save_window_state(StateFlags::all() - StateFlags::VISIBLE);
+    app.exit(0);
+}
+
+#[tauri::command]
+fn quit_app(app: AppHandle) {
+    quit_application(&app);
+}
+
+#[derive(serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+struct AppMetaResponse {
+    version: String,
+    install_mode: String,
+    repo_url: String,
+    manifest_url: String,
+}
+
+#[tauri::command]
+fn get_app_meta() -> AppMetaResponse {
+    AppMetaResponse {
+        version: updater::current_app_version(),
+        install_mode: updater::detect_install_mode().to_string(),
+        repo_url: format!("https://github.com/{}/{}", updater::REPO_OWNER, updater::REPO_NAME),
+        manifest_url: updater::MANIFEST_URL.to_string(),
+    }
+}
+
+#[tauri::command]
+async fn check_for_updates(mirror_url: Option<String>) -> Result<updater::UpdateCheckResult, String> {
+    updater::check_for_updates(mirror_url).await
+}
+
+#[tauri::command]
+async fn install_update(
+    app: AppHandle,
+    download_url: String,
+    asset_name: String,
+    expected_sha256: String,
+    install_mode: String,
+) -> Result<(), String> {
+    updater::download_and_install_update(
+        &app,
+        download_url,
+        asset_name,
+        expected_sha256,
+        install_mode,
+    )
+    .await?;
+    quit_application(&app);
+    Ok(())
+}
+
+#[tauri::command]
+fn open_external_url(url: String) -> Result<(), String> {
+    let trimmed = url.trim();
+    if !trimmed.starts_with("https://") && !trimmed.starts_with("http://") {
+        return Err("仅支持打开 http/https 链接".to_string());
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        const CREATE_NO_WINDOW: u32 = 0x08000000;
+        std::process::Command::new("cmd")
+            .args(["/C", "start", "", trimmed])
+            .creation_flags(CREATE_NO_WINDOW)
+            .spawn()
+            .map_err(|e| format!("无法打开浏览器: {}", e))?;
+        return Ok(());
+    }
+    #[cfg(target_os = "macos")]
+    {
+        std::process::Command::new("open")
+            .arg(trimmed)
+            .spawn()
+            .map_err(|e| format!("无法打开浏览器: {}", e))?;
+        return Ok(());
+    }
+    #[cfg(all(not(windows), not(target_os = "macos")))]
+    {
+        std::process::Command::new("xdg-open")
+            .arg(trimmed)
+            .spawn()
+            .map_err(|e| format!("无法打开浏览器: {}", e))?;
+        Ok(())
+    }
+}
+
+fn show_and_focus_main(app: &AppHandle) {
     if let Some(win) = app.get_webview_window("main") {
         let _ = win.unminimize();
         let _ = win.show();
@@ -249,10 +366,53 @@ pub fn run() {
                 .with_state_flags(StateFlags::all() - StateFlags::VISIBLE)
                 .build(),
         )
+        .on_window_event(|window, event| {
+            if window.label() != "main" {
+                return;
+            }
+            match event {
+                WindowEvent::CloseRequested { api, .. } => {
+                    api.prevent_close();
+                    let app = window.app_handle();
+                    let behavior = app
+                        .try_state::<AppState>()
+                        .and_then(|s| s.close_behavior.lock().ok().map(|g| g.clone()))
+                        .unwrap_or_else(|| "ask".to_string());
+
+                    match behavior.as_str() {
+                        "tray" => {
+                            let _ = window.hide();
+                        }
+                        "exit" => {
+                            quit_application(app);
+                        }
+                        _ => {
+                            show_and_focus_main(app);
+                            let _ = window.emit("app-close-requested", ());
+                        }
+                    }
+                }
+                WindowEvent::Resized(_) => {
+                    let minimize_to_tray = window
+                        .app_handle()
+                        .try_state::<AppState>()
+                        .map(|s| s.minimize_to_tray.load(Ordering::Relaxed))
+                        .unwrap_or(true);
+                    if minimize_to_tray && window.is_minimized().unwrap_or(false) {
+                        let _ = window.hide();
+                    }
+                }
+                _ => {}
+            }
+        })
         .setup(|app| {
             let custom_pricing_path = resolve_custom_pricing_path(app);
             let engine = Arc::new(Mutex::new(CollectorEngine::new(custom_pricing_path)));
-            app.manage(AppState { engine });
+            app.manage(AppState {
+                engine,
+                minimize_to_tray: AtomicBool::new(true),
+                close_behavior: Mutex::new("ask".to_string()),
+            });
 
             if let Some(main_win) = app.get_webview_window("main") {
                 apply_windows_dwm_chrome(&main_win, true);
@@ -261,9 +421,14 @@ pub fn run() {
             // Build system tray icon & menu
             let show_item = MenuItem::with_id(app, "show", "显示观测台", true, None::<&str>)?;
             let hide_item = MenuItem::with_id(app, "hide", "隐藏到托盘", true, None::<&str>)?;
+            let settings_item =
+                MenuItem::with_id(app, "settings", "应用设置", true, None::<&str>)?;
             let sep = PredefinedMenuItem::separator(app)?;
             let quit_item = MenuItem::with_id(app, "quit", "退出", true, None::<&str>)?;
-            let menu = Menu::with_items(app, &[&show_item, &hide_item, &sep, &quit_item])?;
+            let menu = Menu::with_items(
+                app,
+                &[&show_item, &hide_item, &settings_item, &sep, &quit_item],
+            )?;
 
             let mut tray_builder = TrayIconBuilder::with_id("main-tray")
                 .menu(&menu)
@@ -276,8 +441,14 @@ pub fn run() {
                             let _ = win.hide();
                         }
                     }
+                    "settings" => {
+                        show_and_focus_main(app);
+                        if let Some(win) = app.get_webview_window("main") {
+                            let _ = win.emit("app-open-settings", ());
+                        }
+                    }
                     "quit" => {
-                        app.exit(0);
+                        quit_application(app);
                     }
                     _ => {}
                 })
@@ -320,6 +491,13 @@ pub fn run() {
             reset_all_custom_pricing,
             sync_window_theme,
             reveal_main_window,
+            sync_desktop_behavior,
+            hide_to_tray,
+            quit_app,
+            get_app_meta,
+            check_for_updates,
+            install_update,
+            open_external_url,
         ])
         .run(tauri::generate_context!())
         .expect("error while running Antigravity Stats");
