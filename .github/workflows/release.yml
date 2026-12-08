@@ -1,0 +1,247 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - "v*.*.*"
+
+permissions:
+  contents: write
+
+jobs:
+  release:
+    runs-on: windows-latest
+    env:
+      PROJECT_NAME: "antigravity-stats-webui"
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Validate tag and version files
+        id: meta
+        shell: bash
+        run: |
+          TAG="${GITHUB_REF_NAME}"
+          if [[ ! "$TAG" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+            echo "::error::Tag '$TAG' does not match required vx.y.z format."
+            exit 1
+          fi
+          BARE="${TAG#v}"
+          python - <<'PY' "$BARE"
+          import json, re, sys
+          from pathlib import Path
+
+          expected = sys.argv[1]
+
+          pkg_ver = json.loads(Path("package.json").read_text(encoding="utf-8"))["version"]
+          if pkg_ver != expected:
+              print(f"::error::package.json version ({pkg_ver}) does not match tag (v{expected}).", file=sys.stderr)
+              sys.exit(1)
+
+          tauri_ver = json.loads(Path("src-tauri/tauri.conf.json").read_text(encoding="utf-8"))["version"]
+          if tauri_ver != expected:
+              print(f"::error::src-tauri/tauri.conf.json version ({tauri_ver}) does not match tag (v{expected}).", file=sys.stderr)
+              sys.exit(1)
+
+          cargo_text = Path("src-tauri/Cargo.toml").read_text(encoding="utf-8")
+          m = re.search(r'^version\s*=\s*"([^"]+)"', cargo_text, re.MULTILINE)
+          cargo_ver = m.group(1) if m else ""
+          if cargo_ver != expected:
+              print(f"::error::src-tauri/Cargo.toml version ({cargo_ver}) does not match tag (v{expected}).", file=sys.stderr)
+              sys.exit(1)
+
+          print(f"All version files verified at {expected}.")
+          PY
+          echo "tag=$TAG" >> "$GITHUB_OUTPUT"
+          echo "version=$BARE" >> "$GITHUB_OUTPUT"
+
+      - name: Extract release notes from CHANGELOG.md
+        env:
+          TAG: ${{ steps.meta.outputs.tag }}
+        shell: python {0}
+        run: |
+          import os
+          import re
+          import sys
+          from pathlib import Path
+
+          tag = os.environ["TAG"].strip()
+          bare = tag.lstrip("v")
+          changelog_path = Path("CHANGELOG.md")
+          if not changelog_path.is_file():
+              print("::error::CHANGELOG.md not found.", file=sys.stderr)
+              sys.exit(1)
+
+          lines = changelog_path.read_text(encoding="utf-8").splitlines()
+          header_re = re.compile(
+              rf"^##\s+\[?v?{re.escape(bare)}\]?(?:\s*[-—–]\s*.*)?\s*$"
+          )
+
+          collecting = False
+          section: list[str] = []
+          for line in lines:
+              if not collecting:
+                  if header_re.match(line.strip()):
+                      collecting = True
+              else:
+                  if re.match(r"^##\s+", line):
+                      break
+                  section.append(line)
+
+          notes = "\n".join(section).strip()
+          if not collecting or not notes:
+              print(
+                  f"::error::No changelog entry found for {tag} in CHANGELOG.md.",
+                  file=sys.stderr,
+              )
+              sys.exit(1)
+
+          Path("release_notes.md").write_text(notes + "\n", encoding="utf-8")
+          print(f"Extracted {len(notes)} chars of release notes for {tag}.")
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+          cache: "npm"
+
+      - name: Setup Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Rust build cache
+        uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: "src-tauri -> target"
+
+      - name: Install dependencies and verify
+        shell: bash
+        run: |
+          npm ci
+          npm run typecheck
+          (cd src-tauri && cargo test --lib)
+
+      - name: Build Tauri desktop release
+        shell: bash
+        run: npm run tauri:build
+
+      - name: Collect artifacts, SHA256SUMS, and updater manifest
+        env:
+          TAG: ${{ steps.meta.outputs.tag }}
+          VERSION: ${{ steps.meta.outputs.version }}
+          REPO: ${{ github.repository }}
+        shell: bash
+        run: |
+          mkdir -p release-dist
+          ARCHIVE="${PROJECT_NAME}-${TAG}.tar.gz"
+          git archive --format=tar.gz --prefix="${PROJECT_NAME}-${TAG}/" -o "release-dist/${ARCHIVE}" HEAD
+
+          python - <<'PY'
+          import datetime
+          import hashlib
+          import json
+          import os
+          import shutil
+          import sys
+          from pathlib import Path
+
+          tag = os.environ["TAG"]
+          version = os.environ["VERSION"]
+          repo = os.environ["REPO"]
+          dist = Path("release-dist")
+          release_dir = Path("src-tauri/target/release")
+
+          def sha256_file(path: Path) -> str:
+              h = hashlib.sha256()
+              with path.open("rb") as f:
+                  for chunk in iter(lambda: f.read(1024 * 1024), b""):
+                      h.update(chunk)
+              return h.hexdigest()
+
+          # 1. Portable single-exe
+          portable_src = release_dir / "antigravity-stats.exe"
+          if not portable_src.is_file():
+              print("::error::Missing portable binary antigravity-stats.exe", file=sys.stderr)
+              sys.exit(1)
+          portable_name = f"antigravity-stats-{tag}-windows-x64.exe"
+          portable_dst = dist / portable_name
+          shutil.copy2(portable_src, portable_dst)
+
+          # 2. NSIS installer (normalized filename without spaces for universal mirror compatibility)
+          nsis_matches = sorted((release_dir / "bundle/nsis").glob("*-setup.exe"))
+          if not nsis_matches:
+              print("::error::Missing NSIS setup installer", file=sys.stderr)
+              sys.exit(1)
+          nsis_name = f"Antigravity-Stats-{tag}-x64-setup.exe"
+          nsis_dst = dist / nsis_name
+          shutil.copy2(nsis_matches[0], nsis_dst)
+
+          # 3. MSI installer
+          msi_matches = sorted((release_dir / "bundle/msi").glob("*.msi"))
+          if msi_matches:
+              msi_name = f"Antigravity-Stats-{tag}-x64.msi"
+              shutil.copy2(msi_matches[0], dist / msi_name)
+
+          # 4. Generate SHA256SUMS for all packaged artifacts
+          checksum_lines = []
+          hashes = {}
+          for p in sorted(dist.iterdir()):
+              if p.is_file() and p.name not in ("SHA256SUMS", "latest.json"):
+                  digest = sha256_file(p)
+                  hashes[p.name] = digest
+                  checksum_lines.append(f"{digest}  {p.name}")
+          (dist / "SHA256SUMS").write_text("\n".join(checksum_lines) + "\n", encoding="utf-8")
+
+          # 5. Generate latest.json manifest for in-app auto-updater
+          notes = Path("release_notes.md").read_text(encoding="utf-8").strip()
+          base_download = f"https://github.com/{repo}/releases/download/{tag}"
+          manifest = {
+              "version": version,
+              "tag": tag,
+              "pub_date": datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
+              "notes": notes,
+              "assets": {
+                  "windows-x86_64-nsis": {
+                      "name": nsis_name,
+                      "url": f"{base_download}/{nsis_name}",
+                      "sha256": hashes[nsis_name],
+                      "size": nsis_dst.stat().st_size,
+                  },
+                  "windows-x86_64-portable": {
+                      "name": portable_name,
+                      "url": f"{base_download}/{portable_name}",
+                      "sha256": hashes[portable_name],
+                      "size": portable_dst.stat().st_size,
+                  },
+              },
+          }
+          (dist / "latest.json").write_text(
+              json.dumps(manifest, ensure_ascii=False, indent=2) + "\n",
+              encoding="utf-8",
+          )
+          print("Prepared release artifacts:")
+          for p in sorted(dist.iterdir()):
+              print(f"  - {p.name} ({p.stat().st_size:,} bytes)")
+          PY
+
+      - name: Publish GitHub Release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TAG: ${{ steps.meta.outputs.tag }}
+        shell: bash
+        run: |
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            gh release edit "$TAG" \
+              --title "Antigravity Stats ${TAG}" \
+              --notes-file release_notes.md
+            gh release upload "$TAG" release-dist/* --clobber
+          else
+            gh release create "$TAG" release-dist/* \
+              --verify-tag \
+              --title "Antigravity Stats ${TAG}" \
+              --notes-file release_notes.md
+          fi
