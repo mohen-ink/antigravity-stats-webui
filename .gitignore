@@ -1,0 +1,5 @@
+node_modules/
+web/dist/
+data/custom-pricing.json
+data/*.tmp
+.DS_Store
