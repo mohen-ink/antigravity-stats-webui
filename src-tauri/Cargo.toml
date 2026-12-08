@@ -1,6 +1,6 @@
 [package]
 name = "antigravity-stats"
-version = "1.0.0"
+version = "1.0.1"
 description = "Antigravity 本地只读上下文统计与调用统计桌面应用"
 authors = ["Antigravity Stats"]
 edition = "2021"

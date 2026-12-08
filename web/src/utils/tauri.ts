@@ -95,7 +95,7 @@ export async function listenDesktopEvent<T = unknown>(
 
 export interface DesktopAppMeta {
   version: string;
-  installMode: 'nsis' | 'portable' | string;
+  installMode: 'msi' | 'nsis' | 'portable' | string;
   repoUrl: string;
   manifestUrl: string;
 }

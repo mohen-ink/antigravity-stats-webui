@@ -1,6 +1,6 @@
 {
   "name": "antigravity-stats-webui",
-  "version": "1.0.0",
+  "version": "1.0.1",
   "private": true,
   "description": "Antigravity 本地只读上下文统计与调用统计独立 WebUI",
   "engines": {

@@ -76,6 +76,26 @@ pub fn detect_install_mode() -> &'static str {
             if dir.join("uninstall.exe").exists() {
                 return "nsis";
             }
+            if dir.join("Uninstall Antigravity Stats.lnk").exists() {
+                return "msi";
+            }
+            if let Ok(entries) = fs::read_dir(dir) {
+                for entry in entries.flatten() {
+                    let name = entry.file_name().to_string_lossy().to_ascii_lowercase();
+                    if name.starts_with("uninstall") && name.ends_with(".lnk") {
+                        return "msi";
+                    }
+                }
+            }
+            #[cfg(windows)]
+            {
+                let dir_lower = dir.to_string_lossy().to_ascii_lowercase();
+                if dir_lower.contains("\\program files\\")
+                    || dir_lower.contains("\\program files (x86)\\")
+                {
+                    return "msi";
+                }
+            }
         }
     }
     "portable"
@@ -176,20 +196,40 @@ pub async fn check_for_updates(mirror_url: Option<String>) -> Result<UpdateCheck
     let has_update = is_newer_version(&current, &latest_bare);
 
     let mode = detect_install_mode();
-    let (selected_mode, asset) = if mode == "nsis" {
-        if let Some(a) = manifest.assets.get("windows-x86_64-nsis") {
-            ("nsis", Some(a))
-        } else if let Some(a) = manifest.assets.get("windows-x86_64-portable") {
-            ("portable", Some(a))
-        } else {
-            ("nsis", None)
+    let (selected_mode, asset) = match mode {
+        "msi" => {
+            if let Some(a) = manifest.assets.get("windows-x86_64-msi") {
+                ("msi", Some(a))
+            } else if let Some(a) = manifest.assets.get("windows-x86_64-nsis") {
+                ("nsis", Some(a))
+            } else if let Some(a) = manifest.assets.get("windows-x86_64-portable") {
+                ("portable", Some(a))
+            } else {
+                ("msi", None)
+            }
         }
-    } else if let Some(a) = manifest.assets.get("windows-x86_64-portable") {
-        ("portable", Some(a))
-    } else if let Some(a) = manifest.assets.get("windows-x86_64-nsis") {
-        ("nsis", Some(a))
-    } else {
-        ("portable", None)
+        "nsis" => {
+            if let Some(a) = manifest.assets.get("windows-x86_64-nsis") {
+                ("nsis", Some(a))
+            } else if let Some(a) = manifest.assets.get("windows-x86_64-msi") {
+                ("msi", Some(a))
+            } else if let Some(a) = manifest.assets.get("windows-x86_64-portable") {
+                ("portable", Some(a))
+            } else {
+                ("nsis", None)
+            }
+        }
+        _ => {
+            if let Some(a) = manifest.assets.get("windows-x86_64-portable") {
+                ("portable", Some(a))
+            } else if let Some(a) = manifest.assets.get("windows-x86_64-nsis") {
+                ("nsis", Some(a))
+            } else if let Some(a) = manifest.assets.get("windows-x86_64-msi") {
+                ("msi", Some(a))
+            } else {
+                ("portable", None)
+            }
+        }
     };
 
     let (asset_name, download_url, raw_download_url, sha256, size) = match asset {
@@ -258,6 +298,60 @@ fn spawn_detached_nsis(installer_path: &Path) -> Result<(), String> {
         .args(["/P", "/UPDATE", "/R"])
         .spawn()
         .map_err(|e| format!("启动安装程序失败: {}", e))?;
+    Ok(())
+}
+
+#[cfg(windows)]
+fn spawn_detached_msi(msi_path: &Path, update_dir: &Path) -> Result<(), String> {
+    use std::os::windows::process::CommandExt;
+    const CREATE_NO_WINDOW: u32 = 0x08000000;
+
+    let current_exe =
+        std::env::current_exe().map_err(|e| format!("无法获取当前程序路径: {}", e))?;
+    let pid = std::process::id();
+    let script_path = update_dir.join("apply-msi-update.cmd");
+
+    let cur_str = current_exe.to_string_lossy().replace('%', "%%");
+    let msi_str = msi_path.to_string_lossy().replace('%', "%%");
+
+    // Wait for current process to exit cleanly, run passive MSI upgrade, then relaunch app.
+    let script = format!(
+        "@echo off\r\n\
+        chcp 65001 >nul\r\n\
+        set \"TARGET={cur}\"\r\n\
+        set \"MSI_FILE={msi}\"\r\n\
+        set /a RETRIES=0\r\n\
+        :wait_loop\r\n\
+        tasklist /FI \"PID eq {pid}\" 2>nul | find /I \"{pid}\" >nul\r\n\
+        if %errorlevel%==0 (\r\n\
+          set /a RETRIES+=1\r\n\
+          if %RETRIES% GEQ 45 goto run_msi\r\n\
+          ping -n 2 127.0.0.1 >nul\r\n\
+          goto wait_loop\r\n\
+        )\r\n\
+        :run_msi\r\n\
+        msiexec /i \"%MSI_FILE%\" /passive /norestart\r\n\
+        if %errorlevel%==0 goto relaunch\r\n\
+        if %errorlevel%==3010 goto relaunch\r\n\
+        goto cleanup\r\n\
+        :relaunch\r\n\
+        if exist \"%TARGET%\" start \"\" \"%TARGET%\"\r\n\
+        :cleanup\r\n\
+        del /F /Q \"%MSI_FILE%\" >nul 2>&1\r\n\
+        del /F /Q \"%~f0\" >nul 2>&1\r\n",
+        cur = cur_str,
+        msi = msi_str,
+        pid = pid,
+    );
+
+    fs::write(&script_path, script.as_bytes())
+        .map_err(|e| format!("写入 MSI 更新脚本失败: {}", e))?;
+
+    Command::new("cmd")
+        .args(["/C", &script_path.to_string_lossy()])
+        .creation_flags(CREATE_NO_WINDOW)
+        .spawn()
+        .map_err(|e| format!("启动 MSI 安装程序失败: {}", e))?;
     Ok(())
 }
 
@@ -353,7 +447,7 @@ pub async fn download_and_install_update(
     let mut file = File::create(&target_file).map_err(|e| format!("创建临时文件失败: {}", e))?;
     let mut hasher = Sha256::new();
     let mut downloaded: u64 = 0;
-    let mut header_bytes = Vec::with_capacity(2);
+    let mut header_bytes = Vec::with_capacity(8);
     let mut last_emit = Instant::now();
 
     emit_progress(
@@ -372,8 +466,8 @@ pub async fn download_and_install_update(
             let _ = fs::remove_file(&target_file);
             format!("下载中断: {}", e)
         })?;
-        if header_bytes.len() < 2 {
-            let need = 2 - header_bytes.len();
+        if header_bytes.len() < 8 {
+            let need = 8 - header_bytes.len();
             header_bytes.extend_from_slice(&chunk[..chunk.len().min(need)]);
         }
         file.write_all(&chunk).map_err(|e| {
@@ -419,11 +513,16 @@ pub async fn download_and_install_update(
     );
 
     // Reject HTML error pages or invalid binaries immediately
-    if header_bytes.as_slice() != b"MZ" {
+    const MSI_MAGIC: [u8; 8] = [0xD0, 0xCF, 0x11, 0xE0, 0xA1, 0xB1, 0x1A, 0xE1];
+    let valid_magic = if install_mode == "msi" {
+        header_bytes.as_slice() == MSI_MAGIC
+    } else {
+        header_bytes.len() >= 2 && &header_bytes[..2] == b"MZ"
+    };
+    if !valid_magic {
         let _ = fs::remove_file(&target_file);
         return Err(
-            "下载到的文件不是有效的 Windows 可执行文件（加速源可能异常，请更换加速源或切换直连）"
-                .to_string(),
+            "下载到的文件格式无效（加速源可能异常，请更换加速源或切换直连）".to_string(),
         );
     }
 
@@ -448,10 +547,10 @@ pub async fn download_and_install_update(
 
     #[cfg(windows)]
     {
-        if install_mode == "nsis" {
-            spawn_detached_nsis(&target_file)?;
-        } else {
-            spawn_portable_self_replace(&target_file, &update_dir)?;
+        match install_mode.as_str() {
+            "msi" => spawn_detached_msi(&target_file, &update_dir)?,
+            "nsis" => spawn_detached_nsis(&target_file)?,
+            _ => spawn_portable_self_replace(&target_file, &update_dir)?,
         }
     }
 

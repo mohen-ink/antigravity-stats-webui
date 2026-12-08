@@ -182,9 +182,12 @@ jobs:
 
           # 3. MSI installer
           msi_matches = sorted((release_dir / "bundle/msi").glob("*.msi"))
+          msi_name = None
+          msi_dst = None
           if msi_matches:
               msi_name = f"Antigravity-Stats-{tag}-x64.msi"
-              shutil.copy2(msi_matches[0], dist / msi_name)
+              msi_dst = dist / msi_name
+              shutil.copy2(msi_matches[0], msi_dst)
 
           # 4. Generate SHA256SUMS for all packaged artifacts
           checksum_lines = []
@@ -199,25 +202,33 @@ jobs:
           # 5. Generate latest.json manifest for in-app auto-updater
           notes = Path("release_notes.md").read_text(encoding="utf-8").strip()
           base_download = f"https://github.com/{repo}/releases/download/{tag}"
+          assets = {
+              "windows-x86_64-nsis": {
+                  "name": nsis_name,
+                  "url": f"{base_download}/{nsis_name}",
+                  "sha256": hashes[nsis_name],
+                  "size": nsis_dst.stat().st_size,
+              },
+              "windows-x86_64-portable": {
+                  "name": portable_name,
+                  "url": f"{base_download}/{portable_name}",
+                  "sha256": hashes[portable_name],
+                  "size": portable_dst.stat().st_size,
+              },
+          }
+          if msi_name and msi_dst:
+              assets["windows-x86_64-msi"] = {
+                  "name": msi_name,
+                  "url": f"{base_download}/{msi_name}",
+                  "sha256": hashes[msi_name],
+                  "size": msi_dst.stat().st_size,
+              }
           manifest = {
               "version": version,
               "tag": tag,
               "pub_date": datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
               "notes": notes,
-              "assets": {
-                  "windows-x86_64-nsis": {
-                      "name": nsis_name,
-                      "url": f"{base_download}/{nsis_name}",
-                      "sha256": hashes[nsis_name],
-                      "size": nsis_dst.stat().st_size,
-                  },
-                  "windows-x86_64-portable": {
-                      "name": portable_name,
-                      "url": f"{base_download}/{portable_name}",
-                      "sha256": hashes[portable_name],
-                      "size": portable_dst.stat().st_size,
-                  },
-              },
+              "assets": assets,
           }
           (dist / "latest.json").write_text(
               json.dumps(manifest, ensure_ascii=False, indent=2) + "\n",

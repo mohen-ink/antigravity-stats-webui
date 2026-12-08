@@ -531,10 +531,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                 <div className="space-y-1 min-w-0">
                   <div className="flex items-center gap-2 flex-wrap">
                     <span className="text-sm font-semibold text-zinc-900 dark:text-zinc-100 tabular-nums">
-                      Antigravity Stats v{updater.meta?.version || '1.0.0'}
-                    </span>
-                    <span className="px-1.5 py-0.5 text-[10px] rounded-md bg-zinc-200/80 dark:bg-white/[0.08] text-zinc-600 dark:text-zinc-300 font-medium">
-                      {updater.meta?.installMode === 'nsis' ? 'NSIS 安装版' : '便携单文件版'}
+                      Antigravity Stats v{updater.meta?.version || '1.0.1'}
                     </span>
                   </div>
                   <button
@@ -762,7 +759,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
 
             <div className="px-6 py-3.5 border-t border-zinc-200 dark:border-white/[0.08] flex items-center justify-between bg-zinc-50/70 dark:bg-[#0e0f12] select-none">
               <span className="text-[11px] text-zinc-500">
-                所有下载文件均会强制执行 PE 头与 SHA-256 校验后才允许安装
+                所有下载文件均会强制执行文件头与 SHA-256 校验后才允许安装
               </span>
               <button
                 type="button"
