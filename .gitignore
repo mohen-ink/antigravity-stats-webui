@@ -1,5 +1,7 @@
 node_modules/
 web/dist/
+src-tauri/target/
+src-tauri/gen/
 data/custom-pricing.json
 data/*.tmp
 .DS_Store

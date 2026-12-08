@@ -29,6 +29,8 @@ import { ModelsSpeedPage } from './pages/ModelsSpeedPage';
 import { CallLogsPage, type CallsFilterState } from './pages/CallLogsPage';
 import { PricingPage } from './pages/PricingPage';
 import { ContextLimitsModal } from './components/ContextLimitsModal';
+import { WindowControls } from './components/WindowControls';
+import { getDesktopWindow, isTauriRuntime, revealDesktopWindow, syncDesktopTheme } from './utils/tauri';
 
 type NavTab = 'overview' | 'sessions' | 'models' | 'calls' | 'pricing';
 
@@ -73,12 +75,41 @@ export default function App() {
   const [isRefreshing, setIsRefreshing] = useState(false);
   const [errorBanner, setErrorBanner] = useState<string | null>(null);
 
+  const isDesktop = useMemo(() => isTauriRuntime(), []);
+
   useEffect(() => {
     const root = document.documentElement;
-    if (prefs.theme === 'dark') root.classList.add('dark');
+    const isDark = prefs.theme === 'dark';
+    if (isDark) root.classList.add('dark');
     else root.classList.remove('dark');
     savePrefs(prefs);
+    syncDesktopTheme(isDark);
   }, [prefs]);
+
+  useEffect(() => {
+    if (!isDesktop) return;
+    // Wait a frame so dark/light classes have painted before revealing the frameless window
+    const raf = requestAnimationFrame(() => {
+      revealDesktopWindow(prefs.theme === 'dark');
+    });
+    const onContextMenu = (e: MouseEvent) => {
+      const target = e.target as HTMLElement | null;
+      const isEditable =
+        target &&
+        (target.tagName === 'INPUT' ||
+          target.tagName === 'TEXTAREA' ||
+          target.isContentEditable);
+      const hasSelection = Boolean(window.getSelection()?.toString().trim());
+      if (!isEditable && !hasSelection) {
+        e.preventDefault();
+      }
+    };
+    window.addEventListener('contextmenu', onContextMenu);
+    return () => {
+      cancelAnimationFrame(raf);
+      window.removeEventListener('contextmenu', onContextMenu);
+    };
+  }, [isDesktop]);
 
   const fetchActiveData = useCallback(
     async (force = false) => {
@@ -177,15 +208,30 @@ export default function App() {
     setActiveTab('calls');
   };
 
+  const handleHeaderDoubleClick = (e: React.MouseEvent) => {
+    if (!isDesktop) return;
+    const target = e.target as HTMLElement | null;
+    if (target?.closest('button, input, select, a, [role="button"]')) return;
+    getDesktopWindow()?.toggleMaximize().catch(() => {});
+  };
+
   return (
-    <div className="min-h-screen flex bg-[#fafafa] dark:bg-[#0a0a0b] text-zinc-900 dark:text-zinc-100">
+    <div
+      className={`${
+        isDesktop ? 'h-screen overflow-hidden' : 'min-h-screen'
+      } flex bg-[#fafafa] dark:bg-[#0a0a0b] text-zinc-900 dark:text-zinc-100`}
+    >
       {/* 左侧导航栏 — 纯中性黑灰、克制留白（>=1024px 展开，半屏/侧栏自动切顶部导航释放宽度） */}
-      <aside className="w-60 shrink-0 hidden lg:flex flex-col border-r border-zinc-200/90 dark:border-white/[0.07] bg-white dark:bg-[#0e0f12] sticky top-0 h-screen">
-        <div className="px-5 h-16 flex items-center gap-3">
-          <div className="w-8 h-8 rounded-lg bg-zinc-900 dark:bg-zinc-100 flex items-center justify-center text-white dark:text-zinc-950 font-semibold text-xs tracking-tight">
+      <aside className="w-60 shrink-0 hidden lg:flex flex-col border-r border-zinc-200/90 dark:border-white/[0.07] bg-white dark:bg-[#0e0f12] sticky top-0 h-screen select-none">
+        <div
+          data-tauri-drag-region={isDesktop ? '' : undefined}
+          onDoubleClick={handleHeaderDoubleClick}
+          className={`px-5 ${isDesktop ? 'h-14' : 'h-16'} flex items-center gap-3`}
+        >
+          <div className="w-8 h-8 rounded-lg bg-zinc-900 dark:bg-zinc-100 flex items-center justify-center text-white dark:text-zinc-950 font-semibold text-xs tracking-tight pointer-events-none">
             AG
           </div>
-          <div className="min-w-0">
+          <div className="min-w-0 pointer-events-none">
             <div className="text-sm font-semibold tracking-tight text-zinc-900 dark:text-zinc-100">
               Antigravity
             </div>
@@ -247,12 +293,21 @@ export default function App() {
       </aside>
 
       {/* 右侧主容器 */}
-      <div className="flex-1 flex flex-col min-w-0">
-        {/* 极简大气顶栏 — 无多层嵌套胶囊、无丑陋下拉箭头 */}
-        <header className="sticky top-0 z-30 h-16 px-5 lg:px-8 border-b border-zinc-200/90 dark:border-white/[0.07] bg-[#fafafa]/90 dark:bg-[#0a0a0b]/90 backdrop-blur-md flex items-center justify-between gap-4">
+      <div className={`flex-1 flex flex-col min-w-0 ${isDesktop ? 'h-screen overflow-hidden' : ''}`}>
+        {/* 极简沉浸式顶栏 — 桌面端无边框融合拖拽区 + 极简窗口控制 */}
+        <header
+          data-tauri-drag-region={isDesktop ? '' : undefined}
+          onDoubleClick={handleHeaderDoubleClick}
+          className={`sticky top-0 z-30 ${
+            isDesktop ? 'h-14 pl-5 pr-3 lg:pl-7 lg:pr-4' : 'h-16 px-5 lg:px-8'
+          } shrink-0 border-b border-zinc-200/90 dark:border-white/[0.07] bg-[#fafafa]/90 dark:bg-[#0a0a0b]/90 backdrop-blur-md flex items-center justify-between gap-3 select-none`}
+        >
           {/* 左侧：页面标题（窄屏/半屏显示顶部导航） */}
-          <div className="flex items-center gap-4 min-w-0">
-            <div className="hidden lg:flex items-baseline gap-3 min-w-0">
+          <div
+            data-tauri-drag-region={isDesktop ? '' : undefined}
+            className="flex items-center gap-4 min-w-0 flex-1"
+          >
+            <div className="hidden lg:flex items-baseline gap-3 min-w-0 pointer-events-none">
               <h1 className="text-[15px] font-semibold tracking-tight text-zinc-900 dark:text-zinc-50 whitespace-nowrap">
                 {currentNav.label}
               </h1>
@@ -370,11 +425,19 @@ export default function App() {
             >
               {prefs.theme === 'dark' ? <Sun className="w-4 h-4" /> : <Moon className="w-4 h-4" />}
             </button>
+
+            {isDesktop && (
+              <>
+                <span className="h-4 w-px bg-zinc-200 dark:bg-white/[0.1]" />
+                <WindowControls />
+              </>
+            )}
           </div>
         </header>
 
         {/* 主内容区 */}
-        <main className="flex-1 px-5 py-6 lg:px-8 max-w-[1520px] w-full mx-auto">
+        <div className={isDesktop ? 'flex-1 overflow-y-auto' : 'flex-1'}>
+          <main className="px-5 py-6 lg:px-8 max-w-[1520px] w-full mx-auto">
           {errorBanner && (
             <div className="mb-5 px-4 py-3 rounded-xl border border-rose-500/25 bg-rose-500/10 text-rose-500 text-xs">
               {errorBanner}
@@ -435,7 +498,8 @@ export default function App() {
               onPricingChanged={() => fetchActiveData(true)}
             />
           )}
-        </main>
+          </main>
+        </div>
       </div>
 
       <SessionDetailDrawer

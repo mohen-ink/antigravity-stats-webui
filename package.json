@@ -13,9 +13,13 @@
     "build": "vite build --config web/vite.config.ts",
     "start": "node server/index.js",
     "start:no-open": "node server/index.js --no-open",
-    "typecheck": "tsc -p web/tsconfig.json --noEmit"
+    "typecheck": "tsc -p web/tsconfig.json --noEmit",
+    "tauri": "tauri",
+    "tauri:dev": "tauri dev",
+    "tauri:build": "tauri build"
   },
   "dependencies": {
+    "@tauri-apps/api": "^2.13.0",
     "echarts": "^5.6.0",
     "lucide-react": "^0.475.0",
     "react": "^19.0.0",
@@ -23,6 +27,7 @@
   },
   "devDependencies": {
     "@tailwindcss/vite": "^4.0.9",
+    "@tauri-apps/cli": "^2.13.0",
     "@types/react": "^19.0.10",
     "@types/react-dom": "^19.0.4",
     "@vitejs/plugin-react": "^4.3.4",

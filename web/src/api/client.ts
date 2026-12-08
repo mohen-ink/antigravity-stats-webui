@@ -1,3 +1,5 @@
+import { invokeRust, isTauriRuntime } from '../utils/tauri';
+
 export type PeriodFilter = 'today' | 'week' | 'month' | 'all';
 export type SourceFilter = 'all' | 'desktop' | 'cli';
 
@@ -309,14 +311,22 @@ async function fetchJson<T>(url: string, init?: RequestInit): Promise<T> {
 
 export const api = {
   getHealth: (force = false) =>
-    fetchJson<HealthResponse>(`/api/health${force ? '?force=1' : ''}`),
+    isTauriRuntime()
+      ? invokeRust<HealthResponse>('get_health', { force })
+      : fetchJson<HealthResponse>(`/api/health${force ? '?force=1' : ''}`),
 
   getOverview: (period: PeriodFilter, source: SourceFilter, force = false) => {
+    if (isTauriRuntime()) {
+      return invokeRust<OverviewResponse>('get_overview', { period, source, force });
+    }
     const qs = new URLSearchParams({ period, source, ...(force ? { force: '1' } : {}) });
     return fetchJson<OverviewResponse>(`/api/overview?${qs}`);
   },
 
   getSessions: (params: { source: SourceFilter; status?: string; q?: string; sort?: string; force?: boolean }) => {
+    if (isTauriRuntime()) {
+      return invokeRust<SessionsResponse>('get_sessions', { query: params });
+    }
     const qs = new URLSearchParams();
     qs.set('source', params.source);
     if (params.status) qs.set('status', params.status);
@@ -327,6 +337,12 @@ export const api = {
   },
 
   getSessionDetail: (sessionId: string, source?: string) => {
+    if (isTauriRuntime()) {
+      return invokeRust<SessionDetailResponse>('get_session_detail', {
+        sessionId,
+        source: source ?? null,
+      });
+    }
     const qs = source ? `?source=${encodeURIComponent(source)}` : '';
     return fetchJson<SessionDetailResponse>(`/api/sessions/${encodeURIComponent(sessionId)}${qs}`);
   },
@@ -343,6 +359,9 @@ export const api = {
     pageSize?: number;
     force?: boolean;
   }) => {
+    if (isTauriRuntime()) {
+      return invokeRust<CallsResponse>('get_calls', { query: params });
+    }
     const qs = new URLSearchParams();
     qs.set('source', params.source);
     if (params.model) qs.set('model', params.model);
@@ -357,25 +376,39 @@ export const api = {
     return fetchJson<CallsResponse>(`/api/calls?${qs}`);
   },
 
-  getPricing: () => fetchJson<PricingConfigResponse>('/api/pricing'),
+  getPricing: () =>
+    isTauriRuntime()
+      ? invokeRust<PricingConfigResponse>('get_pricing_config')
+      : fetchJson<PricingConfigResponse>('/api/pricing'),
 
   savePricing: (modelKey: string, rule: PricingRule) =>
-    fetchJson<{ ok: boolean; pricingRevision: number; config: PricingConfigResponse }>('/api/pricing', {
-      method: 'PUT',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ modelKey, rules: [rule] }),
-    }),
+    isTauriRuntime()
+      ? invokeRust<{ ok: boolean; pricingRevision: number; config: PricingConfigResponse }>('save_custom_pricing', {
+          modelKey,
+          rules: [rule],
+        })
+      : fetchJson<{ ok: boolean; pricingRevision: number; config: PricingConfigResponse }>('/api/pricing', {
+          method: 'PUT',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ modelKey, rules: [rule] }),
+        }),
 
   deletePricing: (modelKey: string) =>
-    fetchJson<{ ok: boolean; pricingRevision: number; config: PricingConfigResponse }>(
-      `/api/pricing/${encodeURIComponent(modelKey)}`,
-      { method: 'DELETE' }
-    ),
+    isTauriRuntime()
+      ? invokeRust<{ ok: boolean; pricingRevision: number; config: PricingConfigResponse }>('delete_custom_pricing', {
+          modelKey,
+        })
+      : fetchJson<{ ok: boolean; pricingRevision: number; config: PricingConfigResponse }>(
+          `/api/pricing/${encodeURIComponent(modelKey)}`,
+          { method: 'DELETE' }
+        ),
 
   resetAllPricing: () =>
-    fetchJson<{ ok: boolean; pricingRevision: number; config: PricingConfigResponse }>('/api/pricing', {
-      method: 'PUT',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ resetAll: true }),
-    }),
+    isTauriRuntime()
+      ? invokeRust<{ ok: boolean; pricingRevision: number; config: PricingConfigResponse }>('reset_all_custom_pricing')
+      : fetchJson<{ ok: boolean; pricingRevision: number; config: PricingConfigResponse }>('/api/pricing', {
+          method: 'PUT',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ resetAll: true }),
+        }),
 };
